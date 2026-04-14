@@ -1,0 +1,24 @@
+[package]
+name = "monad-testutil"
+version = "0.1.0"
+edition = "2021"
+
+# this is necessary for criterion bench options
+# https://bheisler.github.io/criterion.rs/book/faq.html#cargo-bench-gives-unrecognized-option-errors-for-valid-command-line-options
+[lib]
+bench = false
+
+[dependencies]
+monad-consensus = { workspace = true }
+monad-consensus-state = { workspace = true }
+monad-consensus-types = { workspace = true }
+monad-crypto = { workspace = true }
+monad-mock-swarm = { workspace = true }
+monad-state = { workspace = true }
+monad-tfm = { workspace = true }
+monad-types = { workspace = true }
+monad-updaters = { workspace = true }
+monad-validator = { workspace = true }
+
+alloy-rlp = { workspace = true }
+serde = { workspace = true }

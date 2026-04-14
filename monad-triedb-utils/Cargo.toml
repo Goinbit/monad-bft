@@ -1,0 +1,36 @@
+[package]
+name = "monad-triedb-utils"
+version = "0.1.0"
+edition = "2021"
+
+# this is necessary for criterion bench options
+# https://bheisler.github.io/criterion.rs/book/faq.html#cargo-bench-gives-unrecognized-option-errors-for-valid-command-line-options
+[lib]
+bench = false
+
+[dependencies]
+monad-bls = { workspace = true }
+monad-crypto = { workspace = true }
+monad-eth-types = { workspace = true }
+monad-secp = { workspace = true }
+monad-state-backend = { workspace = true }
+monad-triedb = { workspace = true }
+monad-types = { workspace = true }
+
+alloy-consensus = { workspace = true }
+alloy-primitives = { workspace = true }
+alloy-rlp = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+tracing = { workspace = true, features = ["log"] }
+
+[dev-dependencies]
+monad-eth-testutil = { workspace = true }
+
+alloy-consensus = { workspace = true, features = ["k256"] }
+clap = { workspace = true, features = ["derive"] }
+rand = { workspace = true }
+rand_distr = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
