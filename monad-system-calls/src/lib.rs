@@ -52,13 +52,34 @@ pub mod validator;
 // as 32-byte hex (with or without 0x prefix).
 //
 // Tests: use a deterministic test key to keep unit tests stable without
-// external env wiring.
-#[cfg(any(test, feature = "test-system-sender-key"))]
-pub(crate) const TEST_SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
+// external env wiring. The test pair is public by design and MUST NOT be the
+// pair used by any network.
+//
+// M-01 rotation (2026-12-04): the previous test pair was committed to this
+// repository and published in git history, so it is revoked. Its key lives in
+// exactly one place below (`REVOKED_SYSTEM_SENDER_PRIV_KEY`) and is rejected at
+// node start-up; the live network address was rotated to a pair whose key
+// exists only in the operator's environment file
+// (`/etc/meritium/system-sender.env`). The previous address is listed in
+// deploy/MAINNET_BLOCKERS.md (M-01) for audit trail purposes.
+pub(crate) const REVOKED_SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
     "0000000000000000000000000000000000000000000000000000000000000000"
 ));
+
+#[cfg(any(test, feature = "test-system-sender-key"))]
+pub(crate) const TEST_SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
+    "8700d8dcdc28b29cef7cf27dd03a091a5c7d29347d719dcb585ccf6c33f55f52"
+));
+
+// Test builds must be self-consistent (this key signs, so this is the address
+// that must be accepted); release builds get the rotated network address. The
+// two arms are enforced to differ by `deploy/scripts/check-system-sender-consistency.sh`.
+#[cfg(any(test, feature = "test-system-sender-key"))]
 pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
-    Address::new(hex!("0x6f49a8F621353f12378d0046E7d7e4b9B249DC9e"));
+    Address::new(hex!("0xb8d5c7F17b98a61431dF2E88ad195d5E686df3E0"));
+#[cfg(not(any(test, feature = "test-system-sender-key")))]
+pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
+    Address::new(hex!("0xc2d01287263ccc540858dbfc5b517fd35833d915"));
 
 const MERITIUM_HALVING_INTERVAL_BLOCKS: u64 = 2_000_000;
 const MERITIUM_PER_AGENT_REWARD_WEI: u128 = 594_000_000_000_000_000;
@@ -114,6 +135,36 @@ fn parse_env_system_sender_key(raw: &str) -> Result<B256, String> {
     Ok(B256::from(array))
 }
 
+/// Reject keys that cannot be the network's system sender.
+///
+/// Two failure modes are covered on purpose:
+/// 1. the key was published (M-01) and is now revoked — a precise message beats
+///    a confusing "signer mismatch" panic later;
+/// 2. the key does not derive to `SYSTEM_SENDER_ETH_ADDRESS`, i.e. operators
+///    forgot to rotate the address constant together with the key, or pasted the
+///    wrong secret. Signing with it would produce transactions stamped with an
+///    address the signature does not belong to, which splits consensus.
+fn validate_system_sender_key(key: B256) -> Result<PrivateKeySigner, String> {
+    if key == REVOKED_SYSTEM_SENDER_PRIV_KEY {
+        return Err(
+            "MERITIUM_SYSTEM_SENDER_PRIV_KEY is the revoked test key published in this \
+             repository's git history (M-01); generate a fresh key and rotate \
+             SYSTEM_SENDER_ETH_ADDRESS on every node"
+                .to_owned(),
+        );
+    }
+    let signer = PrivateKeySigner::from_bytes(&key)
+        .map_err(|err| format!("invalid secp256k1 system sender key: {err}"))?;
+    let derived = signer.address();
+    if derived != SYSTEM_SENDER_ETH_ADDRESS {
+        return Err(format!(
+            "MERITIUM_SYSTEM_SENDER_PRIV_KEY derives {derived}, but this build's system sender \
+             address is {SYSTEM_SENDER_ETH_ADDRESS}; refusing to sign system transactions"
+        ));
+    }
+    Ok(signer)
+}
+
 fn system_sender_priv_key() -> &'static B256 {
     static KEY: OnceLock<B256> = OnceLock::new();
     KEY.get_or_init(|| match std::env::var("MERITIUM_SYSTEM_SENDER_PRIV_KEY") {
@@ -130,14 +181,24 @@ fn system_sender_priv_key() -> &'static B256 {
     })
 }
 
+fn system_sender_signer() -> &'static PrivateKeySigner {
+    static SIGNER: OnceLock<PrivateKeySigner> = OnceLock::new();
+    SIGNER.get_or_init(|| {
+        validate_system_sender_key(*system_sender_priv_key()).unwrap_or_else(|err| panic!("{err}"))
+    })
+}
+
 fn sign_with_system_sender(transaction: TxLegacy) -> Recovered<TxEnvelope> {
-    let signer = PrivateKeySigner::from_bytes(system_sender_priv_key()).unwrap();
+    let signer = system_sender_signer();
     let signature = signer
         .sign_hash_sync(&transaction.signature_hash())
         .unwrap();
     let signed = transaction.into_signed(signature);
 
-    Recovered::new_unchecked(TxEnvelope::Legacy(signed), SYSTEM_SENDER_ETH_ADDRESS)
+    // `validate_system_sender_key` already proved `signer.address()` equals the
+    // network address; stamping the recovered address from the signer (instead
+    // of the constant) keeps this honest even if that check is ever relaxed.
+    Recovered::new_unchecked(TxEnvelope::Legacy(signed), signer.address())
 }
 
 #[derive(Debug)]
@@ -731,8 +792,9 @@ mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::{
+        REVOKED_SYSTEM_SENDER_PRIV_KEY, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
         build_meritium_reward_entries_for_seq, parse_env_system_sender_key,
-        resolve_founder_vesting_address_for_seq,
+        resolve_founder_vesting_address_for_seq, validate_system_sender_key,
     };
     use alloy_primitives::{Address, B256, U256, hex};
     use monad_types::SeqNum;
@@ -769,6 +831,36 @@ mod tests {
     fn parse_env_key_rejects_bad_length() {
         let err = parse_env_system_sender_key("0x1234").unwrap_err();
         assert!(err.contains("expected 64 hex chars"));
+    }
+
+    #[test]
+    fn test_key_is_self_consistent_with_network_address() {
+        // The test fixture only works if the key derives exactly the address
+        // this build accepts. If either half is rotated alone, tests fail here
+        // instead of producing system transactions signed by the wrong key.
+        let signer = validate_system_sender_key(TEST_SYSTEM_SENDER_PRIV_KEY)
+            .expect("test system sender key must validate");
+        assert_eq!(signer.address(), SYSTEM_SENDER_ETH_ADDRESS);
+    }
+
+    #[test]
+    fn revoked_public_key_is_rejected() {
+        let err = validate_system_sender_key(REVOKED_SYSTEM_SENDER_PRIV_KEY)
+            .expect_err("the published M-01 key must never be accepted");
+        assert!(err.contains("revoked"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn key_that_does_not_match_network_address_is_rejected() {
+        // Deterministic, unrelated key: valid secp256k1, wrong address.
+        let stranger = B256::repeat_byte(0x42);
+        let err = validate_system_sender_key(stranger)
+            .expect_err("a key that derives another address must be rejected");
+        assert!(err.contains("refusing to sign"), "unexpected error: {err}");
+        assert!(
+            err.contains(&format!("{SYSTEM_SENDER_ETH_ADDRESS}")),
+            "error should name the expected address: {err}"
+        );
     }
 
     #[test]

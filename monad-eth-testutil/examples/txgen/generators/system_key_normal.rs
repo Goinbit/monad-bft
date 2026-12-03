@@ -20,9 +20,16 @@ use alloy_signer_local::LocalSigner;
 
 use crate::prelude::*;
 
-const SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
-    "0000000000000000000000000000000000000000000000000000000000000000"
-));
+// The M-01 pair was published in this repository's git history and is revoked.
+// Load the network's system sender key from the environment instead of
+// hard-coding a secret here.
+fn system_sender_priv_key() -> B256 {
+    let raw = std::env::var("MERITIUM_SYSTEM_SENDER_PRIV_KEY").unwrap_or_else(|_| {
+        panic!("MERITIUM_SYSTEM_SENDER_PRIV_KEY is required to generate system transactions")
+    });
+    let hex_str = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
+    B256::new(hex::decode_to_array(hex_str).expect("system sender key must be 32-byte hex"))
+}
 
 pub struct SystemKeyNormalTxGenerator {
     pub(crate) recipient_keys: KeyPool,
@@ -39,9 +46,9 @@ impl Generator for SystemKeyNormalTxGenerator {
     ) -> Vec<(TxEnvelope, Address, crate::shared::private_key::PrivateKey)> {
         let mut rng = SmallRng::from_entropy();
         let mut txs = Vec::with_capacity(self.tx_per_sender);
-        let system_signer = LocalSigner::from_bytes(&SYSTEM_SENDER_PRIV_KEY).unwrap();
+        let system_signer = LocalSigner::from_bytes(&system_sender_priv_key()).unwrap();
         let (_system_addr, system_key) =
-            crate::shared::private_key::PrivateKey::new_with_pk(SYSTEM_SENDER_PRIV_KEY);
+            crate::shared::private_key::PrivateKey::new_with_pk(system_sender_priv_key());
 
         for i in 0..self.tx_per_sender {
             let to = self.recipient_keys.next_addr();
