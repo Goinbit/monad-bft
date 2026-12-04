@@ -20,15 +20,15 @@
 //! added to the block.
 
 use alloy_consensus::{
-    SignableTransaction, Transaction, TxEnvelope, TxLegacy, transaction::Recovered,
+    transaction::Recovered, SignableTransaction, Transaction, TxEnvelope, TxLegacy,
 };
-use alloy_primitives::{Address, B256, U256, hex};
+use alloy_primitives::{hex, Address, B256, U256};
 use alloy_rlp::Encodable;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use monad_chain_config::{ChainConfig, revision::ChainRevision};
+use monad_chain_config::{revision::ChainRevision, ChainConfig};
 use monad_eth_types::ValidatedTx;
-use monad_types::{Epoch, GENESIS_SEQ_NUM, SeqNum};
+use monad_types::{Epoch, SeqNum, GENESIS_SEQ_NUM};
 use staking_contract::{StakingContractCall, StakingContractTransaction};
 use std::sync::{OnceLock, RwLock};
 use validator::SystemTransactionError;
@@ -55,16 +55,16 @@ pub mod validator;
 // external env wiring. The test pair is public by design and MUST NOT be the
 // pair used by any network.
 //
-// M-01 rotation (2026-12-04): the previous test pair was committed to this
-// repository and published in git history, so it is revoked. Its key lives in
-// exactly one place below (`REVOKED_SYSTEM_SENDER_PRIV_KEY`) and is rejected at
-// node start-up; the live network address was rotated to a pair whose key
+// M-01 rotation (2026-12-04): the previous pair was committed to this
+// repository and published in git history, so it is revoked. This file stores
+// only the revoked *address* — public information, also listed in
+// deploy/MAINNET_BLOCKERS.md (M-01) — and rejects any key that derives it at
+// node start-up. The key itself is stored nowhere in this repository and was
+// purged from git history; the live network address is a fresh pair whose key
 // exists only in the operator's environment file
-// (`/etc/meritium/system-sender.env`). The previous address is listed in
-// deploy/MAINNET_BLOCKERS.md (M-01) for audit trail purposes.
-pub(crate) const REVOKED_SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
-    "0000000000000000000000000000000000000000000000000000000000000000"
-));
+// (`/etc/meritium/system-sender.env`).
+pub const REVOKED_SYSTEM_SENDER_ADDRESS: Address =
+    Address::new(hex!("0x6f49a8F621353f12378d0046E7d7e4b9B249DC9e"));
 
 #[cfg(any(test, feature = "test-system-sender-key"))]
 pub(crate) const TEST_SYSTEM_SENDER_PRIV_KEY: B256 = B256::new(hex!(
@@ -144,24 +144,28 @@ fn parse_env_system_sender_key(raw: &str) -> Result<B256, String> {
 ///    forgot to rotate the address constant together with the key, or pasted the
 ///    wrong secret. Signing with it would produce transactions stamped with an
 ///    address the signature does not belong to, which splits consensus.
-fn validate_system_sender_key(key: B256) -> Result<PrivateKeySigner, String> {
-    if key == REVOKED_SYSTEM_SENDER_PRIV_KEY {
+fn classify_system_sender_address(derived: Address) -> Result<(), String> {
+    if derived == REVOKED_SYSTEM_SENDER_ADDRESS {
         return Err(
-            "MERITIUM_SYSTEM_SENDER_PRIV_KEY is the revoked test key published in this \
-             repository's git history (M-01); generate a fresh key and rotate \
-             SYSTEM_SENDER_ETH_ADDRESS on every node"
+            "MERITIUM_SYSTEM_SENDER_PRIV_KEY derives the revoked system-sender \
+             address published in this repository's git history (M-01); generate \
+             a fresh key and rotate SYSTEM_SENDER_ETH_ADDRESS on every node"
                 .to_owned(),
         );
     }
-    let signer = PrivateKeySigner::from_bytes(&key)
-        .map_err(|err| format!("invalid secp256k1 system sender key: {err}"))?;
-    let derived = signer.address();
     if derived != SYSTEM_SENDER_ETH_ADDRESS {
         return Err(format!(
             "MERITIUM_SYSTEM_SENDER_PRIV_KEY derives {derived}, but this build's system sender \
              address is {SYSTEM_SENDER_ETH_ADDRESS}; refusing to sign system transactions"
         ));
     }
+    Ok(())
+}
+
+fn validate_system_sender_key(key: B256) -> Result<PrivateKeySigner, String> {
+    let signer = PrivateKeySigner::from_bytes(&key)
+        .map_err(|err| format!("invalid secp256k1 system sender key: {err}"))?;
+    classify_system_sender_address(signer.address())?;
     Ok(signer)
 }
 
@@ -758,7 +762,7 @@ impl SystemTransactionGenerator {
 
 #[cfg(test)]
 mod test_utils {
-    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy, transaction::Recovered};
+    use alloy_consensus::{transaction::Recovered, SignableTransaction, TxEnvelope, TxLegacy};
     use alloy_primitives::{Address, Bytes, TxKind};
     use alloy_signer::SignerSync;
     use alloy_signer_local::LocalSigner;
@@ -792,23 +796,24 @@ mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::{
-        REVOKED_SYSTEM_SENDER_PRIV_KEY, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
-        build_meritium_reward_entries_for_seq, parse_env_system_sender_key,
-        resolve_founder_vesting_address_for_seq, validate_system_sender_key,
+        build_meritium_reward_entries_for_seq, classify_system_sender_address,
+        parse_env_system_sender_key, resolve_founder_vesting_address_for_seq,
+        validate_system_sender_key, REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS,
+        TEST_SYSTEM_SENDER_PRIV_KEY,
     };
-    use alloy_primitives::{Address, B256, U256, hex};
+    use alloy_primitives::{hex, Address, B256, U256};
     use monad_types::SeqNum;
 
     #[test]
     fn parse_env_key_accepts_0x_prefixed_hex() {
         let key = parse_env_system_sender_key(
-            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
         )
         .unwrap();
         assert_eq!(
             key,
             B256::new(hex!(
-                "0000000000000000000000000000000000000000000000000000000000000000"
+                "1111111111111111111111111111111111111111111111111111111111111111"
             ))
         );
     }
@@ -816,13 +821,13 @@ mod tests {
     #[test]
     fn parse_env_key_accepts_plain_hex() {
         let key = parse_env_system_sender_key(
-            "0000000000000000000000000000000000000000000000000000000000000000",
+            "1111111111111111111111111111111111111111111111111111111111111111",
         )
         .unwrap();
         assert_eq!(
             key,
             B256::new(hex!(
-                "0000000000000000000000000000000000000000000000000000000000000000"
+                "1111111111111111111111111111111111111111111111111111111111111111"
             ))
         );
     }
@@ -844,10 +849,22 @@ mod tests {
     }
 
     #[test]
-    fn revoked_public_key_is_rejected() {
-        let err = validate_system_sender_key(REVOKED_SYSTEM_SENDER_PRIV_KEY)
-            .expect_err("the published M-01 key must never be accepted");
+    fn revoked_address_is_rejected() {
+        // The revoked pair's *address* is public; the key is deliberately not
+        // stored anywhere in this repository, so the check is exercised at the
+        // address level. `validate_system_sender_key` calls straight into this.
+        let err = classify_system_sender_address(REVOKED_SYSTEM_SENDER_ADDRESS)
+            .expect_err("the published M-01 address must never be accepted");
         assert!(err.contains("revoked"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn revoked_address_is_not_the_live_address() {
+        // Rotation invariant: if a build pointed SYSTEM_SENDER_ETH_ADDRESS at the
+        // revoked pair, every node would refuse to sign. Keep the two distinct
+        // and keep the live address accepted.
+        assert_ne!(REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS);
+        assert!(classify_system_sender_address(SYSTEM_SENDER_ETH_ADDRESS).is_ok());
     }
 
     #[test]
