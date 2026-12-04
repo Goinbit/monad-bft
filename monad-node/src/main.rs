@@ -187,6 +187,11 @@ fn spawn_meritium_reward_signal_indexer(node_state: &NodeState) {
     let policy = TaskRewardSignalIndexPolicy {
         reward_delay_blocks: cfg.reward_signal_delay_blocks,
         prune_depth_blocks: cfg.reward_signal_prune_depth_blocks,
+        // `0` is the documented legacy behaviour (treat the head as safe) and
+        // matches `TaskRewardSignalIndexPolicy::default()`. There is no
+        // `[meritium]` knob for this yet, so picking anything else here would
+        // silently change reward-indexing latency without a way to tune it.
+        confirmation_depth_blocks: 0,
         context: TaskRewardSignalContext::default(),
     };
 

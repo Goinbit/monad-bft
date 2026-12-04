@@ -37,7 +37,7 @@ use monad_types::{BlockId, Epoch, Hash, SeqNum, Stake};
 use tracing::{debug, trace, warn};
 
 use crate::{
-    decode::rlp_decode_account,
+    decode::{rlp_decode_account, rlp_decode_storage_slot},
     key::{create_triedb_key, KeyInput},
 };
 
@@ -49,9 +49,75 @@ pub mod triedb_env;
 const MAX_TRIEDB_ASYNC_POLLS: usize = 640_000;
 const RODB_NODE_LRU_MAX_MEM: u64 = 50 << 20; // 50 MB
 
+/// C4 Phase 4.1 option B: per-epoch validator-set provider.
+///
+/// Returns `None` to indicate "no opinion" (fall through to FFI / boot
+/// fallback). Returning `Some(empty)` is treated as "valid empty result"
+/// and will NOT fall through (use sparingly — typically only when an
+/// authoritative source confirms there are no active validators).
+///
+/// **Important**: the closure receives a `&dyn ValsetTriedbAccess`
+/// providing storage reads against the *existing* `TriedbHandle` (the
+/// one held by `TriedbReader`). It must NOT open a fresh `TriedbHandle`
+/// of its own — `monad::async::AsyncIO` is a per-thread singleton, so
+/// a second handle on the same thread aborts with
+/// `Assertion 'ts.instance == nullptr' failed`.
+///
+/// The implementation is provided by `meritium-node` (which constructs
+/// a closure wrapping `MeritiumValidatorOracle` + the validators.toml
+/// secp-pubkey lookup table). Keeping the type as a closure avoids
+/// adding a `meritium-node` dependency to `monad-triedb-utils` and
+/// dodges the otherwise-circular Cargo graph.
+pub type ValsetFn = Arc<
+    dyn Fn(
+            &dyn ValsetTriedbAccess,
+            SeqNum,
+            Epoch,
+        ) -> Option<Vec<(monad_secp::PubKey, BlsPubKey, Stake)>>
+        + Send
+        + Sync,
+>;
+
+/// C4 Phase 4.1 option B: storage-read access to the running triedb,
+/// exposed for `ValsetFn` closures so they can query on-chain
+/// `ValidatorRegistry.sol` storage WITHOUT opening a second
+/// `TriedbHandle` (which would trip the AsyncIO per-thread assertion).
+///
+/// Implemented by `TriedbReader` (the StateBackend impl that already
+/// owns a `TriedbHandle`). Returns `None` when the slot has never been
+/// written (EVM semantics map this to a 32-byte zero word).
+///
+/// No `Send + Sync` bound — the trait is only ever consulted via a
+/// `&dyn ValsetTriedbAccess` reference borrowed at call time, never
+/// shared across threads as an owned value. `TriedbHandle`'s underlying
+/// FFI pointer is not `Send`/`Sync`, so adding the bound here would
+/// require `unsafe impl`.
+pub trait ValsetTriedbAccess {
+    /// Read the 32-byte storage value at `(address, slot)` against the
+    /// finalized state at `block_num`. Equivalent to `eth_getStorageAt`
+    /// on the JSON-RPC layer, but bypasses RPC entirely.
+    fn read_storage_slot_finalized(
+        &self,
+        block_num: SeqNum,
+        address: &[u8; 20],
+        slot: &[u8; 32],
+    ) -> Option<[u8; 32]>;
+}
+
 pub struct TriedbReader {
     handle: TriedbHandle,
     state_backend_total_lookups: Arc<AtomicU64>,
+    /// C4 Phase 4.1 (Meritium testnet workaround): when the triedb FFI
+    /// returns no validators for an epoch (single-validator testnet has
+    /// no on-chain staking contract entries), fall back to this list
+    /// loaded from validators.toml at boot. Mainnet should leave this
+    /// `None` and rely entirely on the on-chain ValidatorRegistry +
+    /// staking contract.
+    testnet_fallback_valset: Option<Vec<(monad_secp::PubKey, BlsPubKey, Stake)>>,
+    /// C4 Phase 4.1 option B: dynamic per-epoch validator-set source
+    /// (e.g. on-chain ValidatorRegistry oracle). Tried first; on
+    /// `None`/empty falls through to FFI then to `testnet_fallback_valset`.
+    valset_fn: Option<ValsetFn>,
 }
 
 impl TriedbReader {
@@ -65,6 +131,42 @@ impl TriedbReader {
         TriedbHandle::try_new(triedb_path, RODB_NODE_LRU_MAX_MEM).map(|handle| Self {
             handle,
             state_backend_total_lookups: Default::default(),
+            testnet_fallback_valset: None,
+            valset_fn: None,
+        })
+    }
+
+    /// C4 Phase 4.1: open a TriedbReader with a boot-time fallback
+    /// validator set. Used by Meritium single-validator testnet where
+    /// the on-chain staking contract is empty (validators come from
+    /// validators.toml). Mainnet should use `try_new` and rely on the
+    /// staking contract / ValidatorRegistry being populated.
+    pub fn try_new_with_fallback(
+        triedb_path: &Path,
+        fallback: Vec<(monad_secp::PubKey, BlsPubKey, Stake)>,
+    ) -> Option<Self> {
+        TriedbHandle::try_new(triedb_path, RODB_NODE_LRU_MAX_MEM).map(|handle| Self {
+            handle,
+            state_backend_total_lookups: Default::default(),
+            testnet_fallback_valset: Some(fallback),
+            valset_fn: None,
+        })
+    }
+
+    /// C4 Phase 4.1 option B: open a TriedbReader with both a dynamic
+    /// per-epoch valset source (e.g. on-chain ValidatorRegistry oracle)
+    /// and a boot-time toml fallback. Read priority is
+    /// `valset_fn` → triedb FFI → `fallback`.
+    pub fn try_new_with_meritium(
+        triedb_path: &Path,
+        fallback: Vec<(monad_secp::PubKey, BlsPubKey, Stake)>,
+        valset_fn: ValsetFn,
+    ) -> Option<Self> {
+        TriedbHandle::try_new(triedb_path, RODB_NODE_LRU_MAX_MEM).map(|handle| Self {
+            handle,
+            state_backend_total_lookups: Default::default(),
+            testnet_fallback_valset: Some(fallback),
+            valset_fn: Some(valset_fn),
         })
     }
 
@@ -240,6 +342,25 @@ impl TriedbReader {
     }
 }
 
+// C4 Phase 4.1 option B: expose storage reads via the existing
+// `TriedbHandle` so `ValsetFn` closures can query on-chain
+// `ValidatorRegistry.sol` without opening a second handle (which
+// would trip the `monad::async::AsyncIO` per-thread assertion).
+impl ValsetTriedbAccess for TriedbReader {
+    fn read_storage_slot_finalized(
+        &self,
+        block_num: SeqNum,
+        address: &[u8; 20],
+        slot: &[u8; 32],
+    ) -> Option<[u8; 32]> {
+        let (key, key_len_nibbles) =
+            create_triedb_key(Version::Finalized, KeyInput::Storage(address, slot));
+        let raw = self.handle.read(&key, key_len_nibbles, block_num.0)?;
+        // Storage values are RLP-encoded `[storage_key, storage_value]`.
+        rlp_decode_storage_slot(raw)
+    }
+}
+
 impl StateBackend<SecpSignature, BlsSignatureCollection<monad_secp::PubKey>> for TriedbReader {
     fn get_account_statuses<'a>(
         &self,
@@ -337,25 +458,77 @@ impl StateBackend<SecpSignature, BlsSignatureCollection<monad_secp::PubKey>> for
         block_num: SeqNum,
         requested_epoch: Epoch,
     ) -> Vec<(monad_secp::PubKey, BlsPubKey, Stake)> {
-        let validator_set_raw = self
-            .handle
-            .validator_set_at_block(
-                block_num
-                    .0
-                    .try_into()
-                    .expect("block_num doesn't fit in usize"),
-                requested_epoch.0,
-            )
-            .expect("valset is present");
+        // C4 Phase 4.1 option B: try the dynamic valset source first
+        // (e.g. on-chain ValidatorRegistry oracle). On `Some(non-empty)`
+        // return immediately. On `Some(empty)` also return — caller has
+        // explicitly stated "this epoch has no validators" (rare but
+        // valid). On `None` fall through to FFI / boot fallback below.
+        if let Some(valset_fn) = &self.valset_fn {
+            // Pass `self` as the `&dyn ValsetTriedbAccess` — the closure
+            // re-uses the existing TriedbHandle for storage reads.
+            if let Some(set) = valset_fn(self, block_num, requested_epoch) {
+                tracing::info!(
+                    block_num = ?block_num,
+                    requested_epoch = ?requested_epoch,
+                    valset_len = set.len(),
+                    "valset sourced from C4 oracle (option B)"
+                );
+                return set;
+            }
+            tracing::debug!(
+                block_num = ?block_num,
+                requested_epoch = ?requested_epoch,
+                "C4 oracle returned None; falling through to FFI"
+            );
+        }
+
+        // C4 Phase 4.1 (testnet): if the FFI returns None or empty,
+        // fall back to the boot-time set loaded from validators.toml.
+        // This prevents the EmptyValidatorSet panic at epoch boundary
+        // on Meritium single-validator testnet, where the staking
+        // contract isn't populated.
+        let fall_back = || -> Vec<(monad_secp::PubKey, BlsPubKey, Stake)> {
+            if let Some(fallback) = &self.testnet_fallback_valset {
+                tracing::warn!(
+                    block_num = ?block_num,
+                    requested_epoch = ?requested_epoch,
+                    fallback_len = fallback.len(),
+                    "triedb returned no valset; using boot-time fallback (testnet)"
+                );
+                return fallback.clone();
+            }
+            tracing::error!(
+                block_num = ?block_num,
+                requested_epoch = ?requested_epoch,
+                "triedb returned no valset and no fallback configured — \
+                 caller will likely panic with EmptyValidatorSet"
+            );
+            Vec::new()
+        };
+
+        let raw = match self.handle.validator_set_at_block(
+            block_num
+                .0
+                .try_into()
+                .expect("block_num doesn't fit in usize"),
+            requested_epoch.0,
+        ) {
+            Some(r) => r,
+            None => return fall_back(),
+        };
 
         let mut validator_set = Vec::new();
 
-        for validator_data in validator_set_raw.data() {
+        for validator_data in raw.data() {
             let secp_pubkey =
                 monad_secp::PubKey::from_bytes(validator_data.secp_pubkey.as_slice()).unwrap();
             let bls_pubkey = BlsPubKey::from_bytes(validator_data.bls_pubkey.as_slice()).unwrap();
             let stake = Stake::from(U256::from_be_bytes(validator_data.stake));
             validator_set.push((secp_pubkey, bls_pubkey, stake));
+        }
+
+        if validator_set.is_empty() {
+            return fall_back();
         }
 
         let mut unique_secp_keys = HashSet::new();
