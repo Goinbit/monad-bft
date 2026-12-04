@@ -35,7 +35,7 @@ use meritium_node::{
     TaskRewardSignalContext, TaskRewardSignalIndexPolicy, TaskRewardSignalIndexer,
     TaskRewardSignalRpcLogProvider,
 };
-use monad_chain_config::ChainConfig;
+use monad_chain_config::{ChainConfig, MERITIUM_MAINNET_CHAIN_ID};
 use monad_consensus_state::ConsensusConfig;
 use monad_consensus_types::{metrics::Metrics, validator_data::ValidatorSetDataWithEpoch};
 use monad_control_panel::ipc::ControlPanelIpcReceiver;
@@ -402,7 +402,18 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
     // Meritium testnet safety fallback: load the highest validator set
     // entry from validators.toml so triedb empty-epoch reads do not panic
     // with EmptyValidatorSet at epoch boundary.
-    let triedb_fallback_valset = {
+    //
+    // Mainnet must not do this. The fallback silently substitutes a local file
+    // for the on-chain ValidatorRegistry: if the staking contract legitimately
+    // reports "no validators", a mainnet node would keep producing blocks for
+    // a set that only exists on its own disk. So the fallback is compiled into
+    // the node only for non-mainnet chain ids, and mainnet goes through
+    // `TriedbReader::try_new` — strict, on-chain only. Wiring the real
+    // ValidatorRegistry oracle (`try_new_with_meritium`) is the C4 follow-up;
+    // until then mainnet has no fallback by design.
+    let use_boot_fallback = node_state.chain_config.chain_id() != MERITIUM_MAINNET_CHAIN_ID;
+
+    let triedb_fallback_valset = if use_boot_fallback {
         let cfg: monad_consensus_types::validator_data::ValidatorsConfig<SignatureCollectionType> =
             monad_consensus_types::validator_data::ValidatorsConfig::read_from_path(
                 &node_state.validators_path,
@@ -418,7 +429,13 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
             fallback_len = fallback.len(),
             "prepared triedb validator-set fallback from validators.toml"
         );
-        fallback
+        Some(fallback)
+    } else {
+        info!(
+            chain_id = node_state.chain_config.chain_id(),
+            "mainnet: no triedb validator-set fallback; relying on on-chain ValidatorRegistry only"
+        );
+        None
     };
 
     let state_backend = StateBackendThreadClient::new({
@@ -426,9 +443,14 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
         let fallback_valset = triedb_fallback_valset.clone();
 
         move || {
-            let triedb_handle =
-                TriedbReader::try_new_with_fallback(triedb_path.as_path(), fallback_valset.clone())
-                    .expect("triedb should exist in path");
+            let triedb_handle = match fallback_valset {
+                Some(fallback_valset) => {
+                    TriedbReader::try_new_with_fallback(triedb_path.as_path(), fallback_valset)
+                        .expect("triedb should exist in path")
+                }
+                None => TriedbReader::try_new(triedb_path.as_path())
+                    .expect("triedb should exist in path"),
+            };
 
             StateBackendCache::new(triedb_handle, SeqNum(EXECUTION_DELAY))
         }
