@@ -168,6 +168,30 @@ impl MeritiumConfig {
                     );
                 }
             }
+
+            // M-11 — this combination cannot reach consensus, so refuse it at
+            // startup instead of halting the chain a few seconds later.
+            //
+            // Enabling the indexer swaps the proposer's reward source to
+            // `SharedPoawAgentRewardOracle` over a local pending batch, while
+            // every validator keeps reconstructing the expected rewards from
+            // `monad_system_calls::build_meritium_reward_entries_for_seq`
+            // (see `append_meritium_system_calls_for_validation`). Different
+            // code, different lists. On a fresh chain the batch is empty, so the
+            // proposer emits zero reward transactions where validators expect
+            // six (five agents + protocol fund): length mismatch on the first
+            // block, no quorum, chain stops.
+            //
+            // Pinned by `pending_reward_source_cannot_reproduce_the_validator_list`
+            // in chain/meritium-node/src/node_bundle.rs. See deploy/MAINNET_BLOCKERS.md M-11.
+            return Err(
+                "invalid meritium reward signal indexer: refused until M-11 is resolved. \
+                 The proposer would take rewards from a local indexer batch while validators \
+                 reconstruct them from build_meritium_reward_entries_for_seq, so the chain \
+                 cannot reach quorum. Unset task_market_address and reward_signal_rpc_url to \
+                 run with system-call-aligned rewards."
+                    .to_owned(),
+            );
         }
 
         Ok(())
@@ -338,24 +362,26 @@ mod tests {
     }
 
     #[test]
-    fn validate_accepts_reward_signal_indexer_config() {
-        let parsed: Wrapper = toml::from_str(
-            r#"
-            [meritium]
+    fn validate_rejects_reward_signal_indexer_until_m_11_is_resolved() {
+        // Was `validate_accepts_reward_signal_indexer_config`. It is now the
+        // opposite on purpose: the combination is accepted by serde but would
+        // stop block production, so validate() must reject it. Flip this back
+        // only together with a consensus-safe reward-source design (M-11).
+        let toml = r#"
             rewards_enabled = true
-            task_market_address = "0x111122223333444455556666777788889999aaaa"
+            task_market_address = "0x00000000000000000000000000000000000000bb"
             reward_signal_rpc_url = "http://127.0.0.1:8545"
             reward_signal_delay_blocks = 2
             reward_signal_prune_depth_blocks = 64
-            "#,
-        )
-        .expect("parse should succeed");
-        let cfg = parsed.meritium.expect("meritium config");
-
-        assert!(cfg.validate().is_ok());
+        "#;
+        let cfg: MeritiumConfig = toml::from_str(toml).unwrap();
         assert!(cfg.reward_signal_indexing_enabled());
-        assert_eq!(cfg.reward_signal_delay_blocks, 2);
-        assert_eq!(cfg.reward_signal_prune_depth_blocks, 64);
+
+        let err = cfg.validate().expect_err("indexer config must be refused");
+        assert!(
+            err.contains("M-11"),
+            "error should point at the blocker, got: {err}"
+        );
     }
 
     #[test]
