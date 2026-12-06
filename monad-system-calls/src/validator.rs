@@ -35,7 +35,7 @@ use monad_types::Epoch;
 use monad_validator::signature_collection::SignatureCollection;
 use tracing::{debug, info, warn};
 
-use crate::{SYSTEM_SENDER_ETH_ADDRESS, SystemCall, generate_expected_system_calls_for_validation};
+use crate::{SystemCall, generate_expected_system_calls_for_validation, system_sender_eth_address};
 
 #[derive(Debug)]
 pub enum SystemTransactionError {
@@ -73,7 +73,7 @@ pub struct SystemTransactionValidator;
 impl SystemTransactionValidator {
     // Used to validate sender of user transactions in RPC and TxPool
     pub fn is_system_sender(address: Address) -> bool {
-        address == SYSTEM_SENDER_ETH_ADDRESS
+        address == system_sender_eth_address()
     }
 
     // Used to validate inputs of user transactions in RPC and TxPool

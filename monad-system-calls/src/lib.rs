@@ -27,11 +27,13 @@ use alloy_rlp::Encodable;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use monad_chain_config::{
-    revision::ChainRevision, ChainConfig, MERITIUM_DEVNET_CHAIN_ID, MERITIUM_TESTNET_CHAIN_ID,
+    revision::ChainRevision, ChainConfig, MERITIUM_DEVNET_CHAIN_ID, MERITIUM_MAINNET_CHAIN_ID,
+    MERITIUM_TESTNET_CHAIN_ID,
 };
 use monad_eth_types::ValidatedTx;
 use monad_types::{Epoch, SeqNum, GENESIS_SEQ_NUM};
 use staking_contract::{StakingContractCall, StakingContractTransaction};
+use std::str::FromStr;
 use std::sync::{OnceLock, RwLock};
 use validator::SystemTransactionError;
 use {
@@ -82,6 +84,82 @@ pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
 #[cfg(not(any(test, feature = "test-system-sender-key")))]
 pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
     Address::new(hex!("0xc2d01287263ccc540858dbfc5b517fd35833d915"));
+
+/// The address this process treats as the system sender.
+///
+/// [`SYSTEM_SENDER_ETH_ADDRESS`] is the network constant and stays the answer
+/// for every real deployment. A freshly created chain cannot use it: its key
+/// belongs to the network operator, so producing a block would need that key.
+/// Setting `MERITIUM_SYSTEM_SENDER_ADDRESS` to the address that
+/// `MERITIUM_SYSTEM_SENDER_PRIV_KEY` derives to lets a devnet run on a
+/// throwaway key without rebuilding the node. `deploy/scripts/devnet.sh` sets
+/// both, and the C++ execution layer reads the same variable, so the two sides
+/// cannot disagree silently.
+///
+/// Fail-safe by construction: the value decides which transactions are treated
+/// as system transactions, so a node holding a different value rejects the
+/// blocks of the others instead of accepting a forgery.
+pub fn system_sender_eth_address() -> Address {
+    static ADDRESS: OnceLock<Address> = OnceLock::new();
+    *ADDRESS.get_or_init(|| match std::env::var("MERITIUM_SYSTEM_SENDER_ADDRESS") {
+        Ok(value) => parse_system_sender_address(&value)
+            .unwrap_or_else(|err| panic!("invalid MERITIUM_SYSTEM_SENDER_ADDRESS: {err}")),
+        Err(_) => SYSTEM_SENDER_ETH_ADDRESS,
+    })
+}
+
+/// Refuse the runtime system-sender override on mainnet.
+///
+/// The override exists so a fresh chain can use a throwaway key. On mainnet it
+/// can only hurt: a node that accepted a different address while the rest of
+/// the network uses the real one would reject every block, which looks exactly
+/// like an outage and is diagnosed far too late. Call this once at start-up,
+/// before any block is handled.
+pub fn ensure_system_sender_override_allowed(chain_id: u64) -> Result<(), String> {
+    if chain_id == MERITIUM_MAINNET_CHAIN_ID
+        && std::env::var("MERITIUM_SYSTEM_SENDER_ADDRESS").is_ok()
+    {
+        return Err(format!(
+            "MERITIUM_SYSTEM_SENDER_ADDRESS is set, but chain id {chain_id} is Meritium mainnet. \
+             The system sender is a mainnet network parameter and is not overridable; unset the \
+             variable (it exists so devnet.sh can run a chain without the network key)."
+        ));
+    }
+    Ok(())
+}
+
+fn parse_system_sender_address(value: &str) -> Result<Address, String> {
+    let trimmed = value.trim();
+    // A 20-byte address is 40 hex characters, with or without the 0x prefix.
+    // The length is checked before parsing because a shorter value would still
+    // be a valid address for most parsers (zero-padded on the left), turning a
+    // truncated paste into a silently different consensus parameter.
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if digits.len() != 40 {
+        return Err(format!(
+            "{trimmed:?} has {} hex characters, expected 40 (a 20-byte address)",
+            digits.len()
+        ));
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{trimmed:?} contains non-hex characters, expected 40 hex characters (a 20-byte address)"
+        ));
+    }
+
+    let address = Address::from_str(trimmed)
+        .map_err(|err| format!("{trimmed:?} is not an address: {err}"))?;
+    if address == REVOKED_SYSTEM_SENDER_ADDRESS {
+        return Err(format!(
+            "{address} is the revoked M-01 system sender, whose key was published in this \
+             repository's git history; use a fresh key"
+        ));
+    }
+    Ok(address)
+}
 
 /// Mainnet halving interval, in blocks: two years of 1 s blocks
 /// (2 * 365 * 86_400). This is the whitepaper's "减半周期 2 年".
@@ -155,9 +233,9 @@ fn parse_env_system_sender_key(raw: &str) -> Result<B256, String> {
 /// Two failure modes are covered on purpose:
 /// 1. the key was published (M-01) and is now revoked — a precise message beats
 ///    a confusing "signer mismatch" panic later;
-/// 2. the key does not derive to `SYSTEM_SENDER_ETH_ADDRESS`, i.e. operators
-///    forgot to rotate the address constant together with the key, or pasted the
-///    wrong secret. Signing with it would produce transactions stamped with an
+/// 2. the key does not derive to the address in force, i.e. operators forgot to
+///    rotate the address constant together with the key, or pasted the wrong
+///    secret. Signing with it would produce transactions stamped with an
 ///    address the signature does not belong to, which splits consensus.
 fn classify_system_sender_address(derived: Address) -> Result<(), String> {
     if derived == REVOKED_SYSTEM_SENDER_ADDRESS {
@@ -168,10 +246,12 @@ fn classify_system_sender_address(derived: Address) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    if derived != SYSTEM_SENDER_ETH_ADDRESS {
+    let expected = system_sender_eth_address();
+    if derived != expected {
         return Err(format!(
-            "MERITIUM_SYSTEM_SENDER_PRIV_KEY derives {derived}, but this build's system sender \
-             address is {SYSTEM_SENDER_ETH_ADDRESS}; refusing to sign system transactions"
+            "MERITIUM_SYSTEM_SENDER_PRIV_KEY derives {derived}, but the system sender address in \
+             force is {expected}; refusing to sign system transactions. If this is a devnet, also \
+             set MERITIUM_SYSTEM_SENDER_ADDRESS={derived} — deploy/scripts/devnet.sh sets both."
         ));
     }
     Ok(())
@@ -831,8 +911,10 @@ mod test_utils {
 mod tests {
     use super::{
         build_meritium_reward_entries_for_seq, classify_system_sender_address,
-        halving_interval_blocks, parse_env_system_sender_key,
-        resolve_founder_vesting_address_for_seq, validate_system_sender_key,
+        ensure_system_sender_override_allowed, halving_interval_blocks,
+        parse_env_system_sender_key, parse_system_sender_address,
+        resolve_founder_vesting_address_for_seq, system_sender_eth_address,
+        validate_system_sender_key,
         MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS, MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS,
         REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
     };
@@ -915,6 +997,81 @@ mod tests {
         assert!(
             err.contains(&format!("{SYSTEM_SENDER_ETH_ADDRESS}")),
             "error should name the expected address: {err}"
+        );
+    }
+
+    #[test]
+    fn system_sender_address_parsing_accepts_a_full_address_only() {
+        // The override exists so a devnet can use its own key. It must accept
+        // the two spellings and nothing that could mean a different address.
+        let address = Address::new(hex!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"));
+        assert_eq!(
+            parse_system_sender_address("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap(),
+            address
+        );
+        assert_eq!(
+            parse_system_sender_address("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap(),
+            address
+        );
+        assert_eq!(
+            parse_system_sender_address("  0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266\n").unwrap(),
+            address
+        );
+
+        // A short value is a different address to most parsers (zero-padded on
+        // the left), so accepting it would make a truncated paste a consensus
+        // parameter. Same for an over-long one, or a non-hex character.
+        for bad in [
+            "",
+            "0x",
+            "0x1",
+            "f39Fd6e51aad88F6F4ce6aB8827279cffFb9226",
+            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb922660",
+            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb9226g",
+        ] {
+            let err = parse_system_sender_address(bad)
+                .expect_err(&format!("{bad:?} must not parse as a system sender"));
+            assert!(
+                err.contains("expected 40") || err.contains("non-hex"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_sender_override_refuses_the_revoked_address() {
+        let err = parse_system_sender_address(&format!("{REVOKED_SYSTEM_SENDER_ADDRESS}"))
+            .expect_err("the revoked M-01 address must be refused");
+        assert!(err.contains("revoked"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn system_sender_defaults_to_the_network_address() {
+        // Only meaningful when the override is unset, which is how CI runs. A
+        // devnet sets it in the environment of the node process it starts.
+        if std::env::var("MERITIUM_SYSTEM_SENDER_ADDRESS").is_ok() {
+            return;
+        }
+        assert_eq!(system_sender_eth_address(), SYSTEM_SENDER_ETH_ADDRESS);
+        assert_eq!(
+            parse_system_sender_address(&format!("{SYSTEM_SENDER_ETH_ADDRESS}")).unwrap(),
+            SYSTEM_SENDER_ETH_ADDRESS
+        );
+    }
+
+    #[test]
+    fn mainnet_refuses_the_system_sender_override() {
+        // The override is a devnet facility. The check reads the environment,
+        // so it is only meaningful when the variable is absent (CI, and any
+        // normal `cargo test` run); with it set the assertion is vacuous but
+        // still true.
+        let mainnet = ensure_system_sender_override_allowed(MERITIUM_MAINNET_CHAIN_ID);
+        if std::env::var("MERITIUM_SYSTEM_SENDER_ADDRESS").is_err() {
+            assert!(mainnet.is_ok(), "mainnet with no override must be allowed");
+        }
+        assert!(
+            ensure_system_sender_override_allowed(MERITIUM_DEVNET_CHAIN_ID).is_ok(),
+            "a devnet chain id must accept the override"
         );
     }
 

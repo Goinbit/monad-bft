@@ -28,7 +28,7 @@ use monad_eth_block_policy::{
 };
 use monad_eth_txpool_types::{EthTxPoolDropReason, DEFAULT_TX_PRIORITY};
 use monad_eth_types::EthExecutionProtocol;
-use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_system_calls::{validator::SystemTransactionValidator, system_sender_eth_address};
 use monad_tfm::base_fee::MIN_BASE_FEE;
 use monad_types::{Balance, NodeId, Nonce, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
@@ -139,7 +139,7 @@ impl<PT: PubKey> PoolTx<PT> {
                         };
 
                         // system account cannot be used to sign authorizations
-                        if authority == SYSTEM_SENDER_ETH_ADDRESS {
+                        if authority == system_sender_eth_address() {
                             return Some(Err(EthTxPoolDropReason::InvalidSignature));
                         }
 

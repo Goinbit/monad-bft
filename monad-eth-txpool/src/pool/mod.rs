@@ -41,7 +41,7 @@ use monad_eth_block_policy::{
 use monad_eth_txpool_types::{EthTxPoolDropReason, EthTxPoolInternalDropReason, EthTxPoolSnapshot};
 use monad_eth_types::{EthBlockBody, EthExecutionProtocol, ExtractEthAddress, ProposedEthHeader};
 use monad_state_backend::{StateBackend, StateBackendError};
-use monad_system_calls::{SystemTransactionGenerator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_system_calls::SystemTransactionGenerator;
 use monad_types::{DropTimer, Epoch, NodeId, Round, SeqNum};
 use monad_validator::signature_collection::SignatureCollection;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -572,15 +572,16 @@ where
         chain_config: &impl ChainConfig<CRT>,
     ) -> Result<Vec<Recovered<TxEnvelope>>, StateBackendError> {
         // TODO this should be inside SystemTransactionGenerator to prevent
-        // exposing SYSTEM_SENDER_ETH_ADDRESS outside the crate
+        // exposing the system sender address outside the crate
+        let system_sender = monad_system_calls::system_sender_eth_address();
         let next_system_txn_nonce = *block_policy
             .get_account_base_nonces(
                 proposed_seq_num,
                 state_backend,
                 extending_blocks,
-                [SYSTEM_SENDER_ETH_ADDRESS].iter(),
+                [system_sender].iter(),
             )?
-            .get(&SYSTEM_SENDER_ETH_ADDRESS)
+            .get(&system_sender)
             .unwrap();
 
         let parent_block_epoch = {

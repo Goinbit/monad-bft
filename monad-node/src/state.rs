@@ -158,6 +158,23 @@ impl NodeState {
             };
         let chain_config =
             MonadChainConfig::new(node_config.chain_id, devnet_chain_config_override)?;
+
+        // The system sender is a network parameter, but devnets cannot hold the
+        // network key (M-01), so both layers accept an override. Refuse it on
+        // mainnet, and say which address is in force when it is used.
+        monad_system_calls::ensure_system_sender_override_allowed(node_config.chain_id).map_err(
+            |msg| NodeSetupError::Custom {
+                kind: ErrorKind::InvalidValue,
+                msg,
+            },
+        )?;
+        if std::env::var("MERITIUM_SYSTEM_SENDER_ADDRESS").is_ok() {
+            info!(
+                system_sender = %monad_system_calls::system_sender_eth_address(),
+                "system-sender override in effect (devnet/testnet only)"
+            );
+        }
+
         let meritium_oracles = if let Some(cfg) = node_config.meritium.as_ref() {
             cfg.validate().map_err(|msg| NodeSetupError::Custom {
                 kind: ErrorKind::InvalidValue,

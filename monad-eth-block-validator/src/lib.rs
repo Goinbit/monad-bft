@@ -54,7 +54,7 @@ use monad_eth_types::{
 };
 use monad_secp::RecoverableAddress;
 use monad_state_backend::StateBackend;
-use monad_system_calls::{validator::SystemTransactionValidator, SYSTEM_SENDER_ETH_ADDRESS};
+use monad_system_calls::{validator::SystemTransactionValidator, system_sender_eth_address};
 use monad_types::Balance;
 use monad_validator::signature_collection::{SignatureCollection, SignatureCollectionPubKeyType};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -535,7 +535,7 @@ where
                     };
 
                     // do not allow system account from sending authorization
-                    if authority == SYSTEM_SENDER_ETH_ADDRESS {
+                    if authority == system_sender_eth_address() {
                         debug!(
                             ?eth_txn,
                             "transaction includes system account authorization"
