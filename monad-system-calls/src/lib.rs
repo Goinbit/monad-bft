@@ -26,7 +26,9 @@ use alloy_primitives::{hex, Address, B256, U256};
 use alloy_rlp::Encodable;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use monad_chain_config::{revision::ChainRevision, ChainConfig};
+use monad_chain_config::{
+    revision::ChainRevision, ChainConfig, MERITIUM_DEVNET_CHAIN_ID, MERITIUM_TESTNET_CHAIN_ID,
+};
 use monad_eth_types::ValidatedTx;
 use monad_types::{Epoch, SeqNum, GENESIS_SEQ_NUM};
 use staking_contract::{StakingContractCall, StakingContractTransaction};
@@ -81,7 +83,14 @@ pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
 pub const SYSTEM_SENDER_ETH_ADDRESS: Address =
     Address::new(hex!("0xc2d01287263ccc540858dbfc5b517fd35833d915"));
 
-const MERITIUM_HALVING_INTERVAL_BLOCKS: u64 = 2_000_000;
+/// Mainnet halving interval, in blocks: two years of 1 s blocks
+/// (2 * 365 * 86_400). This is the whitepaper's "减半周期 2 年".
+pub const MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS: u64 = 63_072_000;
+/// testnet/devnet halving interval: the historical 2_000_000 (≈23 days at 1 s).
+/// Kept short on purpose — a devnet that halves after two years cannot be
+/// exercised — and unchanged so already-emitted testnet history keeps the meaning
+/// it had when it was recorded. M-12.
+pub const MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS: u64 = 2_000_000;
 const MERITIUM_PER_AGENT_REWARD_WEI: u128 = 594_000_000_000_000_000;
 const MERITIUM_PROTOCOL_FEE_WEI: u128 = 30_000_000_000_000_000;
 const MERITIUM_PROTOCOL_FUND_ADDRESS: Address =
@@ -96,6 +105,12 @@ const MERITIUM_DEFAULT_AGENT_WALLETS: [Address; 5] = [
 
 #[derive(Clone, Debug, Default)]
 pub struct MeritiumSystemCallConfig {
+    /// Network this node is validating. Selects the halving interval, so the
+    /// proposer and every validator must agree on it or block reward lists
+    /// diverge after the first boundary. Set from `node_config.chain_id`.
+    /// `Default` (0) resolves to the mainnet interval — see
+    /// `halving_interval_blocks`.
+    pub chain_id: u64,
     pub rewards_enabled: bool,
     pub audits_enabled: bool,
     pub verifications_enabled: bool,
@@ -479,8 +494,25 @@ where
     system_calls
 }
 
-fn halving_shift_for_seq_num(seq_num: SeqNum) -> usize {
-    (seq_num.0 / MERITIUM_HALVING_INTERVAL_BLOCKS).min(127) as usize
+/// Halving interval for a network.
+///
+/// testnet and devnet keep the short interval (fast enough to exercise
+/// halvings); everything else — mainnet, and any chain id we do not recognise —
+/// uses the whitepaper interval. Unknown ids deliberately get the *slower*
+/// schedule: under-emitting on a misconfigured chain is a bug, over-emitting is
+/// inflation that cannot be clawed back. `MonadChainConfig::new` rejects
+/// unknown ids before this is reached, so the fallback is defence in depth.
+pub fn halving_interval_blocks(chain_id: u64) -> u64 {
+    match chain_id {
+        MERITIUM_TESTNET_CHAIN_ID | MERITIUM_DEVNET_CHAIN_ID => {
+            MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS
+        }
+        _ => MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS,
+    }
+}
+
+fn halving_shift_for_seq_num(seq_num: SeqNum, chain_id: u64) -> usize {
+    (seq_num.0 / halving_interval_blocks(chain_id)).min(127) as usize
 }
 
 fn agent_id_from_address(address: Address) -> B256 {
@@ -511,6 +543,7 @@ pub fn resolve_founder_vesting_address_for_seq(
 /// - 5x founder reward + 1x protocol-fund reward shape
 pub fn build_meritium_reward_entries_for_seq(
     seq_num: SeqNum,
+    chain_id: u64,
     founder_vesting_address: Option<Address>,
     founder_vesting_activation_seq: Option<u64>,
 ) -> Vec<AgentRewardEntry> {
@@ -519,7 +552,7 @@ pub fn build_meritium_reward_entries_for_seq(
         founder_vesting_address,
         founder_vesting_activation_seq,
     );
-    let shift = halving_shift_for_seq_num(seq_num);
+    let shift = halving_shift_for_seq_num(seq_num, chain_id);
     let per_agent_reward = U256::from(MERITIUM_PER_AGENT_REWARD_WEI) >> shift;
     let protocol_fee_reward = U256::from(MERITIUM_PROTOCOL_FEE_WEI) >> shift;
 
@@ -555,6 +588,7 @@ fn append_meritium_system_calls_for_validation(
     if config.rewards_enabled {
         for entry in build_meritium_reward_entries_for_seq(
             seq_num,
+            config.chain_id,
             config.founder_vesting_address,
             config.founder_vesting_activation_seq,
         ) {
@@ -797,11 +831,15 @@ mod test_utils {
 mod tests {
     use super::{
         build_meritium_reward_entries_for_seq, classify_system_sender_address,
-        parse_env_system_sender_key, resolve_founder_vesting_address_for_seq,
-        validate_system_sender_key, REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS,
-        TEST_SYSTEM_SENDER_PRIV_KEY,
+        halving_interval_blocks, parse_env_system_sender_key,
+        resolve_founder_vesting_address_for_seq, validate_system_sender_key,
+        MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS, MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS,
+        REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
     };
     use alloy_primitives::{hex, Address, B256, U256};
+    use monad_chain_config::{
+        MERITIUM_DEVNET_CHAIN_ID, MERITIUM_MAINNET_CHAIN_ID, MERITIUM_TESTNET_CHAIN_ID,
+    };
     use monad_types::SeqNum;
 
     #[test]
@@ -897,8 +935,18 @@ mod tests {
     fn reward_entries_use_legacy_wallets_before_activation_and_vesting_after() {
         let vesting = Address::new(hex!("111122223333444455556666777788889999aaaa"));
 
-        let before = build_meritium_reward_entries_for_seq(SeqNum(99), Some(vesting), Some(100));
-        let after = build_meritium_reward_entries_for_seq(SeqNum(100), Some(vesting), Some(100));
+        let before = build_meritium_reward_entries_for_seq(
+            SeqNum(99),
+            MERITIUM_DEVNET_CHAIN_ID,
+            Some(vesting),
+            Some(100),
+        );
+        let after = build_meritium_reward_entries_for_seq(
+            SeqNum(100),
+            MERITIUM_DEVNET_CHAIN_ID,
+            Some(vesting),
+            Some(100),
+        );
 
         assert_eq!(before.len(), 6);
         assert_eq!(after.len(), 6);
@@ -914,9 +962,19 @@ mod tests {
     }
 
     #[test]
-    fn reward_entries_apply_halving_at_boundary() {
-        let before = build_meritium_reward_entries_for_seq(SeqNum(1_999_999), None, None);
-        let after = build_meritium_reward_entries_for_seq(SeqNum(2_000_000), None, None);
+    fn reward_entries_apply_halving_at_devnet_boundary() {
+        let before = build_meritium_reward_entries_for_seq(
+            SeqNum(1_999_999),
+            MERITIUM_DEVNET_CHAIN_ID,
+            None,
+            None,
+        );
+        let after = build_meritium_reward_entries_for_seq(
+            SeqNum(2_000_000),
+            MERITIUM_DEVNET_CHAIN_ID,
+            None,
+            None,
+        );
 
         assert_eq!(before.len(), 6);
         assert_eq!(after.len(), 6);
@@ -935,6 +993,76 @@ mod tests {
         assert_eq!(
             after[5].reward_amount,
             U256::from(15_000_000_000_000_000u128)
+        );
+    }
+
+    /// M-12: mainnet must halve on the whitepaper schedule (2 years), not on the
+    /// devnet's 2_000_000-block shortcut. Before the chain-id split both networks
+    /// shared one constant, which would have halved mainnet after ~23 days and
+    /// capped lifetime emission at ~1.2% of the 1B supply.
+    #[test]
+    fn mainnet_ignores_the_devnet_halving_boundary() {
+        let at_devnet_boundary = build_meritium_reward_entries_for_seq(
+            SeqNum(2_000_000),
+            MERITIUM_MAINNET_CHAIN_ID,
+            None,
+            None,
+        );
+        assert_eq!(
+            at_devnet_boundary[0].reward_amount,
+            U256::from(594_000_000_000_000_000u128),
+            "mainnet must not halve at the devnet's 2M-block boundary"
+        );
+    }
+
+    #[test]
+    fn reward_entries_apply_halving_at_mainnet_boundary() {
+        let before = build_meritium_reward_entries_for_seq(
+            SeqNum(63_071_999),
+            MERITIUM_MAINNET_CHAIN_ID,
+            None,
+            None,
+        );
+        let after = build_meritium_reward_entries_for_seq(
+            SeqNum(63_072_000),
+            MERITIUM_MAINNET_CHAIN_ID,
+            None,
+            None,
+        );
+
+        assert_eq!(
+            before[0].reward_amount,
+            U256::from(594_000_000_000_000_000u128)
+        );
+        assert_eq!(
+            after[0].reward_amount,
+            U256::from(297_000_000_000_000_000u128)
+        );
+    }
+
+    #[test]
+    fn halving_interval_routing_is_explicit_per_network() {
+        assert_eq!(
+            halving_interval_blocks(MERITIUM_MAINNET_CHAIN_ID),
+            MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS
+        );
+        assert_eq!(
+            halving_interval_blocks(MERITIUM_TESTNET_CHAIN_ID),
+            MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS
+        );
+        assert_eq!(
+            halving_interval_blocks(MERITIUM_DEVNET_CHAIN_ID),
+            MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS
+        );
+        // Unknown ids get the slower (mainnet) schedule: over-emitting is
+        // unrecoverable, under-emitting is a visible bug.
+        assert_eq!(
+            halving_interval_blocks(0),
+            MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS
+        );
+        assert_eq!(
+            halving_interval_blocks(1),
+            MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS
         );
     }
 }

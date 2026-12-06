@@ -164,6 +164,10 @@ impl NodeState {
                 msg,
             })?;
             set_meritium_system_call_config(MeritiumSystemCallConfig {
+                // Validators rebuild the expected reward list with this chain
+                // id; a proposer on another network would diverge at the first
+                // halving boundary.
+                chain_id: node_config.chain_id,
                 rewards_enabled: cfg.rewards_enabled,
                 audits_enabled: cfg.audits_enabled,
                 verifications_enabled: cfg.verifications_enabled,
@@ -175,6 +179,7 @@ impl NodeState {
             });
             info!("configured meritium system-call validation alignment");
             info!(
+                chain_id = node_config.chain_id,
                 rewards_enabled = cfg.rewards_enabled,
                 audits_enabled = cfg.audits_enabled,
                 verifications_enabled = cfg.verifications_enabled,
@@ -201,6 +206,7 @@ impl NodeState {
                 None
             };
             build_oracle_bundle(MeritiumBundleInputs {
+                chain_id: node_config.chain_id,
                 rewards_enabled: cfg.rewards_enabled,
                 audits_enabled: cfg.audits_enabled,
                 verifications_enabled: cfg.verifications_enabled,
