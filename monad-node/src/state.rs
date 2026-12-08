@@ -27,7 +27,7 @@ use meritium_node::{
     build_oracle_bundle, MeritiumBundleInputs, MeritiumOracleBundle, SharedPendingRewardBatch,
 };
 use monad_bls::BlsKeyPair;
-use monad_chain_config::MonadChainConfig;
+use monad_chain_config::{MonadChainConfig, MERITIUM_MAINNET_CHAIN_ID};
 use monad_consensus_types::validator_data::ValidatorsConfigFile;
 use monad_control_panel::TracingReload;
 use monad_keystore::keystore::Keystore;
@@ -180,6 +180,21 @@ impl NodeState {
                 kind: ErrorKind::InvalidValue,
                 msg,
             })?;
+            // C4: mainnet has no validators.toml fallback (see main.rs), so
+            // without a registry address the first epoch boundary has no
+            // validator source and the node halts with EmptyValidatorSet.
+            // Refuse at startup rather than after the chain stops producing.
+            if node_config.chain_id == MERITIUM_MAINNET_CHAIN_ID
+                && cfg.validator_registry_address.is_none()
+            {
+                return Err(NodeSetupError::Custom {
+                    kind: ErrorKind::InvalidValue,
+                    msg: "mainnet requires [meritium].validator_registry_address: without it \
+                          the epoch boundary has no validator source and the chain halts with \
+                          EmptyValidatorSet"
+                        .to_owned(),
+                });
+            }
             set_meritium_system_call_config(MeritiumSystemCallConfig {
                 // Validators rebuild the expected reward list with this chain
                 // id; a proposer on another network would diverge at the first

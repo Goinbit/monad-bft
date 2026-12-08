@@ -109,6 +109,10 @@ impl MeritiumConfig {
             }
         }
 
+        if let Some(addr) = &self.validator_registry_address {
+            validate_nonzero_hex_address(addr, "validator_registry_address")?;
+        }
+
         if let Some(addr) = &self.founder_vesting_address {
             let raw = addr
                 .strip_prefix("0x")
@@ -339,6 +343,36 @@ mod tests {
         };
         let err = cfg.validate().expect_err("validate should fail");
         assert!(err.contains("zero address"));
+    }
+
+    #[test]
+    fn validate_accepts_validator_registry_address() {
+        let cfg = MeritiumConfig {
+            validator_registry_address: Some("0x1234567890abcdef1234567890abcdef12345678".to_owned()),
+            ..MeritiumConfig::default()
+        };
+        cfg.validate().expect("full-length nonzero address is valid");
+    }
+
+    #[test]
+    fn validate_rejects_malformed_validator_registry_address() {
+        for bad in [
+            "0x1234",
+            "0xzz34567890abcdef1234567890abcdef12345678",
+            "0x0000000000000000000000000000000000000000",
+        ] {
+            let cfg = MeritiumConfig {
+                validator_registry_address: Some(bad.to_owned()),
+                ..MeritiumConfig::default()
+            };
+            let err = cfg
+                .validate()
+                .expect_err("malformed registry address must be rejected");
+            assert!(
+                err.contains("validator_registry_address"),
+                "error should name the field, got: {err}"
+            );
+        }
     }
 
     #[test]

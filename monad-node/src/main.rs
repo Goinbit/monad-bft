@@ -90,6 +90,7 @@ use self::{cli::Cli, error::NodeSetupError, state::NodeState};
 
 mod cli;
 mod error;
+mod meritium_valset;
 mod state;
 
 #[cfg(all(not(target_env = "msvc"), feature = "jemallocator"))]
@@ -404,13 +405,15 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
     // with EmptyValidatorSet at epoch boundary.
     //
     // Mainnet must not do this. The fallback silently substitutes a local file
-    // for the on-chain ValidatorRegistry: if the staking contract legitimately
-    // reports "no validators", a mainnet node would keep producing blocks for
-    // a set that only exists on its own disk. So the fallback is compiled into
-    // the node only for non-mainnet chain ids, and mainnet goes through
-    // `TriedbReader::try_new` — strict, on-chain only. Wiring the real
-    // ValidatorRegistry oracle (`try_new_with_meritium`) is the C4 follow-up;
-    // until then mainnet has no fallback by design.
+    // for the on-chain ValidatorRegistry: if the registry legitimately reports
+    // "no validators", a mainnet node would keep producing blocks for a set
+    // that only exists on its own disk. So the fallback is compiled into the
+    // node only for non-mainnet chain ids.
+    //
+    // C4: when a ValidatorRegistry address is configured, the on-chain set is
+    // the primary source on every chain id (the fallback only applies if the
+    // registry read fails). On mainnet the address is mandatory — see
+    // NodeState::setup — so a mainnet node never silently runs on validators.toml.
     let use_boot_fallback = node_state.chain_config.chain_id() != MERITIUM_MAINNET_CHAIN_ID;
 
     let triedb_fallback_valset = if use_boot_fallback {
@@ -433,26 +436,47 @@ async fn run(node_state: NodeState) -> Result<(), ()> {
     } else {
         info!(
             chain_id = node_state.chain_config.chain_id(),
-            "mainnet: no triedb validator-set fallback; relying on on-chain ValidatorRegistry only"
+            "mainnet: no triedb validator-set fallback; validator set comes from the on-chain ValidatorRegistry"
         );
         None
     };
 
+    let registry_valset_fn = node_state
+        .node_config
+        .meritium
+        .as_ref()
+        .and_then(|cfg| cfg.validator_registry_address.as_deref())
+        .map(|addr| {
+            let address: Address = addr
+                .parse()
+                .expect("validator_registry_address should be pre-validated");
+            info!(
+                registry = %address,
+                "sourcing BFT validator sets from on-chain ValidatorRegistry (C4)"
+            );
+            meritium_valset::registry_valset_fn(address)
+        });
+
     let state_backend = StateBackendThreadClient::new({
         let triedb_path = node_state.triedb_path.clone();
         let fallback_valset = triedb_fallback_valset.clone();
+        let registry_valset_fn = registry_valset_fn.clone();
 
         move || {
-            let triedb_handle = match fallback_valset {
-                Some(fallback_valset) => {
-                    TriedbReader::try_new_with_fallback(triedb_path.as_path(), fallback_valset)
-                        .expect("triedb should exist in path")
+            let reader = match (fallback_valset.clone(), registry_valset_fn.clone()) {
+                (fallback, Some(valset_fn)) => TriedbReader::try_new_with_meritium(
+                    triedb_path.as_path(),
+                    fallback.unwrap_or_default(),
+                    valset_fn,
+                ),
+                (Some(fallback), None) => {
+                    TriedbReader::try_new_with_fallback(triedb_path.as_path(), fallback)
                 }
-                None => TriedbReader::try_new(triedb_path.as_path())
-                    .expect("triedb should exist in path"),
-            };
+                (None, None) => TriedbReader::try_new(triedb_path.as_path()),
+            }
+            .expect("triedb should exist in path");
 
-            StateBackendCache::new(triedb_handle, SeqNum(EXECUTION_DELAY))
+            StateBackendCache::new(reader, SeqNum(EXECUTION_DELAY))
         }
     });
 
