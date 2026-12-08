@@ -83,6 +83,18 @@ pub fn registry_valset_fn(registry_address: Address) -> ValsetFn {
                 Ok(entries) => {
                     let mut set = Vec::with_capacity(entries.len());
                     for entry in entries {
+                        // A slashed validator can sit between 0 and MIN_STAKE
+                        // during its exit notice period. Zero stake is not a
+                        // zero-weight vote — the validator set assumes positive
+                        // weights (upstream asserts it), so drop it here rather
+                        // than hand the consensus layer a zero-weight member.
+                        if entry.stake == 0 {
+                            warn!(
+                                ip_port = %entry.ip_port,
+                                "validator registry: zero-stake validator skipped"
+                            );
+                            continue;
+                        }
                         let secp = match SecpPubKey::from_bytes(&entry.node_id) {
                             Ok(key) => key,
                             Err(err) => {
@@ -115,6 +127,14 @@ pub fn registry_valset_fn(registry_address: Address) -> ValsetFn {
                         valset_len = set.len(),
                         "validator set sourced from on-chain ValidatorRegistry"
                     );
+                    if set.is_empty() {
+                        // "Some(empty)" means "authoritative: there are no
+                        // validators" and suppresses the fallback. After
+                        // dropping zero-stake entries this is not authoritative,
+                        // so decline instead.
+                        debug!("validator registry set is empty after filtering; falling through");
+                        return None;
+                    }
                     Some(set)
                 }
                 Err(ValidatorOracleError::EmptyRegistry) => {
