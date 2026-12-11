@@ -195,6 +195,9 @@ impl NodeState {
                         .to_owned(),
                 });
             }
+            let registration = cfg
+                .registrations_enabled
+                .then(monad_system_calls::agent_registration_contract::devnet_registration_fixture);
             set_meritium_system_call_config(MeritiumSystemCallConfig {
                 // Validators rebuild the expected reward list with this chain
                 // id; a proposer on another network would diverge at the first
@@ -203,6 +206,7 @@ impl NodeState {
                 rewards_enabled: cfg.rewards_enabled,
                 audits_enabled: cfg.audits_enabled,
                 verifications_enabled: cfg.verifications_enabled,
+                registration,
                 founder_vesting_address: cfg.founder_vesting_address.as_deref().map(|addr| {
                     addr.parse()
                         .expect("founder_vesting_address should be pre-validated")
@@ -242,6 +246,7 @@ impl NodeState {
                 rewards_enabled: cfg.rewards_enabled,
                 audits_enabled: cfg.audits_enabled,
                 verifications_enabled: cfg.verifications_enabled,
+                registration,
                 vrf_seed: cfg.vrf_seed.as_deref(),
                 founder_vesting_address: cfg.founder_vesting_address.as_deref(),
                 founder_vesting_activation_seq: cfg.founder_vesting_activation_seq,

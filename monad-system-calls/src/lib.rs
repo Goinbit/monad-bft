@@ -42,9 +42,13 @@ use {
     agent_verification_contract::{
         AgentVerificationCall, AgentVerificationEntry, AgentVerificationTransaction,
     },
+    agent_registration_contract::{
+        AgentRegistrationCall, AgentRegistrationEntry, AgentRegistrationTransaction,
+    },
 };
 
 pub mod agent_audit_contract;
+pub mod agent_registration_contract;
 pub mod agent_reward_contract;
 pub mod agent_verification_contract;
 pub mod staking_contract;
@@ -192,6 +196,10 @@ pub struct MeritiumSystemCallConfig {
     pub rewards_enabled: bool,
     pub audits_enabled: bool,
     pub verifications_enabled: bool,
+    /// Devnet/test fixture: one deterministic 0x1004 registration per block
+    /// while set. On mainnet this must stay None — a real node reads the
+    /// AgentRegistry contract through the oracle instead.
+    pub registration: Option<AgentRegistrationEntry>,
     pub founder_vesting_address: Option<Address>,
     pub founder_vesting_activation_seq: Option<u64>,
 }
@@ -306,6 +314,7 @@ enum SystemCall {
     AgentRewardCall(AgentRewardCall),
     AgentAuditCall(AgentAuditCall),
     AgentVerificationCall(AgentVerificationCall),
+    AgentRegistrationCall(AgentRegistrationCall),
 }
 
 impl SystemCall {
@@ -315,6 +324,7 @@ impl SystemCall {
             || AgentRewardCall::is_restricted_agent_reward_call(txn)
             || AgentAuditCall::is_restricted_agent_audit_call(txn)
             || AgentVerificationCall::is_restricted_agent_verification_call(txn)
+            || AgentRegistrationCall::is_restricted_agent_registration_call(txn)
     }
 
     // Used to validate inputs of the expected system transactions
@@ -408,6 +418,35 @@ impl SystemCall {
                 }
                 Ok(())
             }
+            Self::AgentRegistrationCall(agent_registration_call) => {
+                let expected_dest = Some(
+                    AgentRegistrationCall::AGENT_REGISTRATION_CONTRACT_ADDRESS,
+                );
+                let actual_dest = sys_txn.tx.to();
+                if expected_dest != actual_dest {
+                    return Err(SystemTransactionError::UnexpectedDestAddress {
+                        expected: AgentRegistrationCall::AGENT_REGISTRATION_CONTRACT_ADDRESS,
+                        actual: actual_dest,
+                    });
+                }
+                let expected_value = U256::ZERO;
+                let actual_value = sys_txn.tx.value();
+                if expected_value != actual_value {
+                    return Err(SystemTransactionError::UnexpectedValue {
+                        expected_value,
+                        actual_value,
+                    });
+                }
+                let expected = agent_registration_call.get_transaction_input();
+                let actual = sys_txn.tx.input().to_vec().into();
+                if expected != actual {
+                    return Err(SystemTransactionError::UnexpectedInput {
+                        expected_input: expected,
+                        actual_input: actual,
+                    });
+                }
+                Ok(())
+            }
         }
     }
 
@@ -429,6 +468,11 @@ impl SystemCall {
                     agent_verification_call.into_signed_transaction(chain_id, nonce),
                 )
             }
+            Self::AgentRegistrationCall(agent_registration_call) => {
+                SystemTransaction::AgentRegistrationTransaction(
+                    agent_registration_call.into_signed_transaction(chain_id, nonce),
+                )
+            }
         }
     }
 }
@@ -439,6 +483,7 @@ pub enum SystemTransaction {
     AgentRewardTransaction(AgentRewardTransaction),
     AgentAuditTransaction(AgentAuditTransaction),
     AgentVerificationTransaction(AgentVerificationTransaction),
+    AgentRegistrationTransaction(AgentRegistrationTransaction),
 }
 
 impl SystemTransaction {
@@ -455,6 +500,9 @@ impl SystemTransaction {
             }
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().signer()
+            }
+            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
+                agent_registration_transaction.inner().signer()
             }
         };
         assert_eq!(signer, SYSTEM_SENDER_ETH_ADDRESS);
@@ -475,6 +523,9 @@ impl SystemTransaction {
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().nonce()
             }
+            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
+                agent_registration_transaction.inner().nonce()
+            }
         }
     }
 
@@ -492,6 +543,9 @@ impl SystemTransaction {
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().length()
             }
+            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
+                agent_registration_transaction.inner().length()
+            }
         }
     }
 }
@@ -508,6 +562,9 @@ impl From<SystemTransaction> for Recovered<TxEnvelope> {
             }
             SystemTransaction::AgentVerificationTransaction(agent_verification_txn) => {
                 agent_verification_txn.into_inner()
+            }
+            SystemTransaction::AgentRegistrationTransaction(agent_registration_txn) => {
+                agent_registration_txn.into_inner()
             }
         }
     }
@@ -698,6 +755,15 @@ fn append_meritium_system_calls_for_validation(
             }),
         ));
     }
+
+    // Must be appended LAST: validators compare the expected list
+    // position-by-position with the proposer's, and the proposer appends
+    // registrations after verifications too.
+    if let Some(entry) = config.registration {
+        system_calls.push(SystemCall::AgentRegistrationCall(
+            AgentRegistrationCall::from_entry(entry),
+        ));
+    }
 }
 
 fn generate_expected_system_calls_for_validation<CCT, CRT>(
@@ -846,6 +912,7 @@ impl SystemTransactionGenerator {
         rewards: impl IntoIterator<Item = AgentRewardEntry>,
         audits: impl IntoIterator<Item = AgentAuditEntry>,
         verifications: impl IntoIterator<Item = AgentVerificationEntry>,
+        registrations: impl IntoIterator<Item = AgentRegistrationEntry>,
     ) -> Vec<SystemTransaction>
     where
         CCT: ChainConfig<CRT>,
@@ -867,6 +934,13 @@ impl SystemTransactionGenerator {
             let txn = AgentVerificationCall::from_entry(entry)
                 .into_signed_transaction(chain_config.chain_id(), nonce);
             txs.push(SystemTransaction::AgentVerificationTransaction(txn));
+            nonce += 1;
+        }
+
+        for entry in registrations {
+            let txn = AgentRegistrationCall::from_entry(entry)
+                .into_signed_transaction(chain_config.chain_id(), nonce);
+            txs.push(SystemTransaction::AgentRegistrationTransaction(txn));
             nonce += 1;
         }
 

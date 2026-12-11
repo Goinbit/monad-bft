@@ -21,7 +21,7 @@ use alloy_consensus::{
 use alloy_primitives::Address;
 use alloy_rlp::Encodable;
 use itertools::{Either, Itertools};
-use meritium_node::MeritiumOracleBundle;
+use meritium_node::{AgentRegistrationOracle, MeritiumOracleBundle};
 use monad_chain_config::{
     execution_revision::MonadExecutionRevision,
     revision::{ChainRevision, MockChainRevision},
@@ -612,6 +612,11 @@ where
                     block_author,
                 ),
                 self.meritium_oracles.verifications.verifications_for_block(
+                    proposed_seq_num,
+                    proposed_epoch,
+                    block_author,
+                ),
+                self.meritium_oracles.registrations.registrations_for_block(
                     proposed_seq_num,
                     proposed_epoch,
                     block_author,
