@@ -164,6 +164,68 @@ mod tests {
         assert_eq!(&input[48..68], &[0x11u8; 20]);
     }
 
+    /// The C++ parser decodes these bytes back by raw offset, so the encoder
+    /// must survive exactly those rules: right-aligned u8/u16 words, wallet
+    /// right-aligned in its word, reputation big-endian. Edge values are where
+    /// a width or endianness mistake shows up (255/256 straddle a byte
+    /// boundary; 65535 is the u16 ceiling).
+    #[test]
+    fn calldata_round_trips_through_the_cpp_decode_rules() {
+        for (tier, reputation) in [
+            (1u8, 0u16),
+            (1, 1),
+            (2, 255),
+            (3, 256),
+            (4, 500),
+            (4, 1000),
+            (4, 65535),
+        ] {
+            let entry = AgentRegistrationEntry {
+                agent_id: B256::with_last_byte(0x42),
+                wallet: Address::repeat_byte(0xAB),
+                tier,
+                reputation,
+            };
+            let input = AgentRegistrationCall::from_entry(entry).get_transaction_input();
+            assert_eq!(input.len(), 132);
+
+            // parse_agent_registration_update: memcpy agent_id at 4, wallet at
+            // 36+12, tier at 99, reputation at 130..132 big-endian.
+            assert_eq!(&input[4..36], entry.agent_id.as_slice());
+            assert_eq!(&input[48..68], entry.wallet.as_slice());
+            let decoded_tier = if input[99] <= 4 { input[99] } else { 0 };
+            let decoded_reputation = u16::from_be_bytes([input[130], input[131]]);
+            assert_eq!(decoded_tier, tier, "tier {tier} / reputation {reputation}");
+            assert_eq!(
+                decoded_reputation, reputation,
+                "tier {tier} / reputation {reputation}"
+            );
+
+            // Everything above the payload byte stays zero, otherwise the C++
+            // parser would read garbage into the high bytes of the word.
+            assert!(input[68..99].iter().all(|b| *b == 0), "tier word padding");
+            assert!(input[100..130].iter().all(|b| *b == 0), "reputation word padding");
+        }
+    }
+
+    /// A tier above the registry's range is encoded verbatim and the C++ side
+    /// folds it to `AgentTier::Unregistered` (0). Pinning it here keeps the
+    /// sentinel from silently becoming a real tier.
+    #[test]
+    fn out_of_range_tier_encodes_verbatim_and_decodes_to_the_sentinel() {
+        let input = AgentRegistrationCall::from_entry(AgentRegistrationEntry {
+            agent_id: B256::with_last_byte(0x01),
+            wallet: Address::repeat_byte(0x02),
+            tier: 5,
+            reputation: 500,
+        })
+        .get_transaction_input();
+
+        assert_eq!(input[99], 5, "encoder keeps the raw tier");
+        let decoded = if input[99] <= 4 { input[99] } else { 0 };
+        assert_eq!(decoded, 0, "C++ folds tier > 4 to Unregistered");
+    }
+
     #[test]
     fn destination_and_selector_are_reserved() {
         let entry = AgentRegistrationEntry {
