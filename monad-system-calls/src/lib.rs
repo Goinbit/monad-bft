@@ -1296,4 +1296,107 @@ mod tests {
             MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS
         );
     }
+
+    /// The validator rebuilds the expected system-call list as "upstream staking
+    /// calls + meritium extras appended in a fixed order" and then compares it
+    /// position-by-position with the proposer's list. The proposer builds the
+    /// same tail from the oracle bundle. If either side reorders or drops an
+    /// entry, every block carrying it is rejected — the failure mode that makes
+    /// M-13 (live AgentRegistry registrations) a validation-path problem and not
+    /// just an oracle problem. Pin the order for the registration tail here.
+    #[test]
+    fn registration_tail_matches_the_bundle_order() {
+        use monad_eth_types::ValidatedTx;
+
+        let entry = super::agent_registration_contract::devnet_registration_fixture();
+        let config = super::MeritiumSystemCallConfig {
+            chain_id: 1337,
+            registration: Some(entry),
+            ..Default::default()
+        };
+        let mut expected_tail = Vec::new();
+        super::append_meritium_system_calls_for_validation(
+            &mut expected_tail,
+            SeqNum(1),
+            &config,
+        );
+        assert_eq!(expected_tail.len(), 1, "only the registration is enabled");
+
+        let txs =
+            super::SystemTransactionGenerator::generate_system_transactions_with_meritium_bundle(
+                SeqNum(1),
+                monad_types::Epoch(0),
+                monad_types::Epoch(0),
+                Address::ZERO,
+                0,
+                &monad_chain_config::MockChainConfig::DEFAULT,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![entry],
+            );
+        let tail_start = txs.len() - expected_tail.len();
+        for (call, txn) in expected_tail.iter().zip(txs.into_iter().skip(tail_start)) {
+            let validated = ValidatedTx {
+                tx: txn.into(),
+                authorizations_7702: Vec::new(),
+            };
+            call.validate_system_transaction_input(&validated)
+                .expect("proposer registration tail must match the expected call");
+        }
+    }
+
+    /// Counterpart of the test above: when only one side has the registration
+    /// enabled, the lists differ in length and the validator rejects the block
+    /// before looking at any individual entry. That is exactly what a
+    /// proposer-only AgentRegistry oracle would do today (M-13).
+    #[test]
+    fn registration_on_one_side_only_is_a_length_mismatch() {
+        let entry = super::agent_registration_contract::devnet_registration_fixture();
+        let config = super::MeritiumSystemCallConfig {
+            chain_id: 1337,
+            registration: Some(entry),
+            ..Default::default()
+        };
+        let mut expected_tail = Vec::new();
+        super::append_meritium_system_calls_for_validation(
+            &mut expected_tail,
+            SeqNum(1),
+            &config,
+        );
+
+        // A proposer that only builds the upstream list (i.e. no registry
+        // oracle wired) emits no 0x1004 transaction at all...
+        let upstream_only = super::SystemTransactionGenerator::generate_system_transactions(
+            SeqNum(1),
+            monad_types::Epoch(0),
+            monad_types::Epoch(0),
+            Address::ZERO,
+            0,
+            &monad_chain_config::MockChainConfig::DEFAULT,
+        );
+        assert!(
+            !upstream_only.iter().any(|txn| matches!(
+                txn,
+                super::SystemTransaction::AgentRegistrationTransaction(_)
+            )),
+            "upstream-only proposer must not emit a registration transaction"
+        );
+
+        // ...so its list is exactly one transaction shorter than the list the
+        // validator rebuilds, and `validate_system_transactions_input` rejects
+        // on the length check before comparing any entry.
+        let staking_calls = super::generate_system_calls(
+            SeqNum(1),
+            monad_types::Epoch(0),
+            monad_types::Epoch(0),
+            Address::ZERO,
+            &monad_chain_config::MockChainConfig::DEFAULT,
+        );
+        assert_eq!(
+            staking_calls.len() + expected_tail.len(),
+            upstream_only.len() + 1,
+            "validator expects upstream staking calls + exactly the registration tail"
+        );
+    }
 }
