@@ -20,18 +20,18 @@
 //! added to the block.
 
 use alloy_consensus::{
-    transaction::Recovered, SignableTransaction, Transaction, TxEnvelope, TxLegacy,
+    SignableTransaction, Transaction, TxEnvelope, TxLegacy, transaction::Recovered,
 };
-use alloy_primitives::{hex, Address, B256, U256};
+use alloy_primitives::{Address, B256, U256, hex};
 use alloy_rlp::Encodable;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use monad_chain_config::{
-    revision::ChainRevision, ChainConfig, MERITIUM_DEVNET_CHAIN_ID, MERITIUM_MAINNET_CHAIN_ID,
-    MERITIUM_TESTNET_CHAIN_ID,
+    ChainConfig, MERITIUM_DEVNET_CHAIN_ID, MERITIUM_MAINNET_CHAIN_ID, MERITIUM_TESTNET_CHAIN_ID,
+    revision::ChainRevision,
 };
 use monad_eth_types::ValidatedTx;
-use monad_types::{Epoch, SeqNum, GENESIS_SEQ_NUM};
+use monad_types::{Epoch, GENESIS_SEQ_NUM, SeqNum};
 use staking_contract::{StakingContractCall, StakingContractTransaction};
 use std::str::FromStr;
 use std::sync::{OnceLock, RwLock};
@@ -42,13 +42,9 @@ use {
     agent_verification_contract::{
         AgentVerificationCall, AgentVerificationEntry, AgentVerificationTransaction,
     },
-    agent_registration_contract::{
-        AgentRegistrationCall, AgentRegistrationEntry, AgentRegistrationTransaction,
-    },
 };
 
 pub mod agent_audit_contract;
-pub mod agent_registration_contract;
 pub mod agent_reward_contract;
 pub mod agent_verification_contract;
 pub mod staking_contract;
@@ -196,10 +192,6 @@ pub struct MeritiumSystemCallConfig {
     pub rewards_enabled: bool,
     pub audits_enabled: bool,
     pub verifications_enabled: bool,
-    /// Devnet/test fixture: one deterministic 0x1004 registration per block
-    /// while set. On mainnet this must stay None — a real node reads the
-    /// AgentRegistry contract through the oracle instead.
-    pub registration: Option<AgentRegistrationEntry>,
     pub founder_vesting_address: Option<Address>,
     pub founder_vesting_activation_seq: Option<u64>,
 }
@@ -314,7 +306,6 @@ enum SystemCall {
     AgentRewardCall(AgentRewardCall),
     AgentAuditCall(AgentAuditCall),
     AgentVerificationCall(AgentVerificationCall),
-    AgentRegistrationCall(AgentRegistrationCall),
 }
 
 impl SystemCall {
@@ -324,7 +315,6 @@ impl SystemCall {
             || AgentRewardCall::is_restricted_agent_reward_call(txn)
             || AgentAuditCall::is_restricted_agent_audit_call(txn)
             || AgentVerificationCall::is_restricted_agent_verification_call(txn)
-            || AgentRegistrationCall::is_restricted_agent_registration_call(txn)
     }
 
     // Used to validate inputs of the expected system transactions
@@ -418,35 +408,6 @@ impl SystemCall {
                 }
                 Ok(())
             }
-            Self::AgentRegistrationCall(agent_registration_call) => {
-                let expected_dest = Some(
-                    AgentRegistrationCall::AGENT_REGISTRATION_CONTRACT_ADDRESS,
-                );
-                let actual_dest = sys_txn.tx.to();
-                if expected_dest != actual_dest {
-                    return Err(SystemTransactionError::UnexpectedDestAddress {
-                        expected: AgentRegistrationCall::AGENT_REGISTRATION_CONTRACT_ADDRESS,
-                        actual: actual_dest,
-                    });
-                }
-                let expected_value = U256::ZERO;
-                let actual_value = sys_txn.tx.value();
-                if expected_value != actual_value {
-                    return Err(SystemTransactionError::UnexpectedValue {
-                        expected_value,
-                        actual_value,
-                    });
-                }
-                let expected = agent_registration_call.get_transaction_input();
-                let actual = sys_txn.tx.input().to_vec().into();
-                if expected != actual {
-                    return Err(SystemTransactionError::UnexpectedInput {
-                        expected_input: expected,
-                        actual_input: actual,
-                    });
-                }
-                Ok(())
-            }
         }
     }
 
@@ -468,11 +429,6 @@ impl SystemCall {
                     agent_verification_call.into_signed_transaction(chain_id, nonce),
                 )
             }
-            Self::AgentRegistrationCall(agent_registration_call) => {
-                SystemTransaction::AgentRegistrationTransaction(
-                    agent_registration_call.into_signed_transaction(chain_id, nonce),
-                )
-            }
         }
     }
 }
@@ -483,7 +439,6 @@ pub enum SystemTransaction {
     AgentRewardTransaction(AgentRewardTransaction),
     AgentAuditTransaction(AgentAuditTransaction),
     AgentVerificationTransaction(AgentVerificationTransaction),
-    AgentRegistrationTransaction(AgentRegistrationTransaction),
 }
 
 impl SystemTransaction {
@@ -500,9 +455,6 @@ impl SystemTransaction {
             }
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().signer()
-            }
-            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
-                agent_registration_transaction.inner().signer()
             }
         };
         assert_eq!(signer, SYSTEM_SENDER_ETH_ADDRESS);
@@ -523,9 +475,6 @@ impl SystemTransaction {
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().nonce()
             }
-            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
-                agent_registration_transaction.inner().nonce()
-            }
         }
     }
 
@@ -543,9 +492,6 @@ impl SystemTransaction {
             Self::AgentVerificationTransaction(agent_verification_transaction) => {
                 agent_verification_transaction.inner().length()
             }
-            Self::AgentRegistrationTransaction(agent_registration_transaction) => {
-                agent_registration_transaction.inner().length()
-            }
         }
     }
 }
@@ -562,9 +508,6 @@ impl From<SystemTransaction> for Recovered<TxEnvelope> {
             }
             SystemTransaction::AgentVerificationTransaction(agent_verification_txn) => {
                 agent_verification_txn.into_inner()
-            }
-            SystemTransaction::AgentRegistrationTransaction(agent_registration_txn) => {
-                agent_registration_txn.into_inner()
             }
         }
     }
@@ -755,15 +698,6 @@ fn append_meritium_system_calls_for_validation(
             }),
         ));
     }
-
-    // Must be appended LAST: validators compare the expected list
-    // position-by-position with the proposer's, and the proposer appends
-    // registrations after verifications too.
-    if let Some(entry) = config.registration {
-        system_calls.push(SystemCall::AgentRegistrationCall(
-            AgentRegistrationCall::from_entry(entry),
-        ));
-    }
 }
 
 fn generate_expected_system_calls_for_validation<CCT, CRT>(
@@ -912,7 +846,6 @@ impl SystemTransactionGenerator {
         rewards: impl IntoIterator<Item = AgentRewardEntry>,
         audits: impl IntoIterator<Item = AgentAuditEntry>,
         verifications: impl IntoIterator<Item = AgentVerificationEntry>,
-        registrations: impl IntoIterator<Item = AgentRegistrationEntry>,
     ) -> Vec<SystemTransaction>
     where
         CCT: ChainConfig<CRT>,
@@ -937,20 +870,13 @@ impl SystemTransactionGenerator {
             nonce += 1;
         }
 
-        for entry in registrations {
-            let txn = AgentRegistrationCall::from_entry(entry)
-                .into_signed_transaction(chain_config.chain_id(), nonce);
-            txs.push(SystemTransaction::AgentRegistrationTransaction(txn));
-            nonce += 1;
-        }
-
         txs
     }
 }
 
 #[cfg(test)]
 mod test_utils {
-    use alloy_consensus::{transaction::Recovered, SignableTransaction, TxEnvelope, TxLegacy};
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, Bytes, TxKind};
     use alloy_signer::SignerSync;
     use alloy_signer_local::LocalSigner;
@@ -984,15 +910,15 @@ mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::{
+        MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS, MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS,
+        REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
         build_meritium_reward_entries_for_seq, classify_system_sender_address,
         ensure_system_sender_override_allowed, halving_interval_blocks,
         parse_env_system_sender_key, parse_system_sender_address,
         resolve_founder_vesting_address_for_seq, system_sender_eth_address,
         validate_system_sender_key,
-        MERITIUM_HALVING_INTERVAL_DEVNET_BLOCKS, MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS,
-        REVOKED_SYSTEM_SENDER_ADDRESS, SYSTEM_SENDER_ETH_ADDRESS, TEST_SYSTEM_SENDER_PRIV_KEY,
     };
-    use alloy_primitives::{hex, Address, B256, U256};
+    use alloy_primitives::{Address, B256, U256, hex};
     use monad_chain_config::{
         MERITIUM_DEVNET_CHAIN_ID, MERITIUM_MAINNET_CHAIN_ID, MERITIUM_TESTNET_CHAIN_ID,
     };
@@ -1294,109 +1220,6 @@ mod tests {
         assert_eq!(
             halving_interval_blocks(1),
             MERITIUM_HALVING_INTERVAL_MAINNET_BLOCKS
-        );
-    }
-
-    /// The validator rebuilds the expected system-call list as "upstream staking
-    /// calls + meritium extras appended in a fixed order" and then compares it
-    /// position-by-position with the proposer's list. The proposer builds the
-    /// same tail from the oracle bundle. If either side reorders or drops an
-    /// entry, every block carrying it is rejected — the failure mode that makes
-    /// M-13 (live AgentRegistry registrations) a validation-path problem and not
-    /// just an oracle problem. Pin the order for the registration tail here.
-    #[test]
-    fn registration_tail_matches_the_bundle_order() {
-        use monad_eth_types::ValidatedTx;
-
-        let entry = super::agent_registration_contract::devnet_registration_fixture();
-        let config = super::MeritiumSystemCallConfig {
-            chain_id: 1337,
-            registration: Some(entry),
-            ..Default::default()
-        };
-        let mut expected_tail = Vec::new();
-        super::append_meritium_system_calls_for_validation(
-            &mut expected_tail,
-            SeqNum(1),
-            &config,
-        );
-        assert_eq!(expected_tail.len(), 1, "only the registration is enabled");
-
-        let txs =
-            super::SystemTransactionGenerator::generate_system_transactions_with_meritium_bundle(
-                SeqNum(1),
-                monad_types::Epoch(0),
-                monad_types::Epoch(0),
-                Address::ZERO,
-                0,
-                &monad_chain_config::MockChainConfig::DEFAULT,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec![entry],
-            );
-        let tail_start = txs.len() - expected_tail.len();
-        for (call, txn) in expected_tail.iter().zip(txs.into_iter().skip(tail_start)) {
-            let validated = ValidatedTx {
-                tx: txn.into(),
-                authorizations_7702: Vec::new(),
-            };
-            call.validate_system_transaction_input(&validated)
-                .expect("proposer registration tail must match the expected call");
-        }
-    }
-
-    /// Counterpart of the test above: when only one side has the registration
-    /// enabled, the lists differ in length and the validator rejects the block
-    /// before looking at any individual entry. That is exactly what a
-    /// proposer-only AgentRegistry oracle would do today (M-13).
-    #[test]
-    fn registration_on_one_side_only_is_a_length_mismatch() {
-        let entry = super::agent_registration_contract::devnet_registration_fixture();
-        let config = super::MeritiumSystemCallConfig {
-            chain_id: 1337,
-            registration: Some(entry),
-            ..Default::default()
-        };
-        let mut expected_tail = Vec::new();
-        super::append_meritium_system_calls_for_validation(
-            &mut expected_tail,
-            SeqNum(1),
-            &config,
-        );
-
-        // A proposer that only builds the upstream list (i.e. no registry
-        // oracle wired) emits no 0x1004 transaction at all...
-        let upstream_only = super::SystemTransactionGenerator::generate_system_transactions(
-            SeqNum(1),
-            monad_types::Epoch(0),
-            monad_types::Epoch(0),
-            Address::ZERO,
-            0,
-            &monad_chain_config::MockChainConfig::DEFAULT,
-        );
-        assert!(
-            !upstream_only.iter().any(|txn| matches!(
-                txn,
-                super::SystemTransaction::AgentRegistrationTransaction(_)
-            )),
-            "upstream-only proposer must not emit a registration transaction"
-        );
-
-        // ...so its list is exactly one transaction shorter than the list the
-        // validator rebuilds, and `validate_system_transactions_input` rejects
-        // on the length check before comparing any entry.
-        let staking_calls = super::generate_system_calls(
-            SeqNum(1),
-            monad_types::Epoch(0),
-            monad_types::Epoch(0),
-            Address::ZERO,
-            &monad_chain_config::MockChainConfig::DEFAULT,
-        );
-        assert_eq!(
-            staking_calls.len() + expected_tail.len(),
-            upstream_only.len() + 1,
-            "validator expects upstream staking calls + exactly the registration tail"
         );
     }
 }

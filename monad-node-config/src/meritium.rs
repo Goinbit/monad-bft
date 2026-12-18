@@ -18,8 +18,6 @@ pub struct MeritiumConfig {
     pub rewards_enabled: bool,
     pub audits_enabled: bool,
     pub verifications_enabled: bool,
-    /// Feature gate for emitting 0x1004 registration system txs.
-    pub registrations_enabled: bool,
     pub vrf_seed: Option<String>,
     /// Optional founder vesting contract wallet.
     ///
@@ -43,7 +41,8 @@ pub struct MeritiumConfig {
     pub reward_signal_delay_blocks: u64,
     /// How many source blocks to retain before pruning indexed pending batches.
     pub reward_signal_prune_depth_blocks: u64,
-    /// Optional AgentRegistry contract address (used by registration oracle paths).
+    /// Optional AgentRegistry contract address (legacy config field; the
+    /// 0x0101 precompile reads the genesis-frozen contract address directly).
     pub agent_registry_address: Option<String>,
     /// Optional ValidatorRegistry contract address (used by C4 option B paths).
     pub validator_registry_address: Option<String>,
@@ -55,7 +54,6 @@ impl Default for MeritiumConfig {
             rewards_enabled: false,
             audits_enabled: false,
             verifications_enabled: false,
-            registrations_enabled: false,
             vrf_seed: None,
             founder_vesting_address: None,
             founder_vesting_activation_seq: None,
@@ -348,10 +346,13 @@ mod tests {
     #[test]
     fn validate_accepts_validator_registry_address() {
         let cfg = MeritiumConfig {
-            validator_registry_address: Some("0x1234567890abcdef1234567890abcdef12345678".to_owned()),
+            validator_registry_address: Some(
+                "0x1234567890abcdef1234567890abcdef12345678".to_owned(),
+            ),
             ..MeritiumConfig::default()
         };
-        cfg.validate().expect("full-length nonzero address is valid");
+        cfg.validate()
+            .expect("full-length nonzero address is valid");
     }
 
     #[test]
